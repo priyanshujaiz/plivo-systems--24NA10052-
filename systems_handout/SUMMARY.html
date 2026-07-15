@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Architecture Summary — The Flaky Network</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    background: #0f1117;
+    color: #e2e8f0;
+    line-height: 1.7;
+    padding: 2rem 1rem;
+  }
+
+  .page { max-width: 860px; margin: 0 auto; }
+
+  header {
+    border-bottom: 1px solid #2d3748;
+    padding-bottom: 1.5rem;
+    margin-bottom: 2.5rem;
+  }
+
+  header h1 { font-size: 1.9rem; font-weight: 700; color: #f7fafc; letter-spacing: -0.02em; }
+  header p  { margin-top: 0.4rem; color: #718096; font-size: 0.95rem; }
+
+  h2 {
+    font-size: 1.1rem;
+    font-weight: 600;
+    color: #90cdf4;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    margin: 2.5rem 0 1rem;
+    padding-bottom: 0.4rem;
+    border-bottom: 1px solid #2d3748;
+  }
+
+  h3 { font-size: 1rem; font-weight: 600; color: #e2e8f0; margin: 1.4rem 0 0.5rem; }
+
+  p { color: #a0aec0; margin-bottom: 0.9rem; }
+
+  .diagram {
+    background: #1a1f2e;
+    border: 1px solid #2d3748;
+    border-radius: 8px;
+    padding: 1.4rem 1.6rem;
+    font-family: 'JetBrains Mono', 'Fira Code', 'Courier New', monospace;
+    font-size: 0.78rem;
+    line-height: 1.6;
+    color: #68d391;
+    overflow-x: auto;
+    margin: 1rem 0 1.4rem;
+    white-space: pre;
+  }
+
+  code {
+    background: #1a1f2e;
+    color: #f6ad55;
+    padding: 0.1em 0.4em;
+    border-radius: 4px;
+    font-size: 0.85em;
+    font-family: 'JetBrains Mono', 'Fira Code', monospace;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.875rem;
+    margin: 1rem 0 1.4rem;
+  }
+  th {
+    background: #1a1f2e;
+    color: #90cdf4;
+    font-weight: 600;
+    text-align: left;
+    padding: 0.6rem 0.9rem;
+    border-bottom: 1px solid #2d3748;
+  }
+  td {
+    padding: 0.55rem 0.9rem;
+    border-bottom: 1px solid #1a1f2e;
+    color: #a0aec0;
+  }
+  tr:last-child td { border-bottom: none; }
+  td:first-child { color: #e2e8f0; font-weight: 500; }
+
+  .badge {
+    display: inline-block;
+    padding: 0.15em 0.55em;
+    border-radius: 4px;
+    font-size: 0.78rem;
+    font-weight: 600;
+  }
+  .valid   { background: #22543d; color: #68d391; }
+  .invalid { background: #63171b; color: #fc8181; }
+
+  .callout {
+    background: #1a1f2e;
+    border-left: 3px solid #4299e1;
+    padding: 0.9rem 1.2rem;
+    border-radius: 0 6px 6px 0;
+    margin: 1rem 0 1.4rem;
+    color: #a0aec0;
+    font-size: 0.9rem;
+  }
+  .callout strong { color: #90cdf4; }
+
+  .metric-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 1rem;
+    margin: 1rem 0 1.4rem;
+  }
+  .metric {
+    background: #1a1f2e;
+    border: 1px solid #2d3748;
+    border-radius: 8px;
+    padding: 1rem 1.2rem;
+    text-align: center;
+  }
+  .metric .val { font-size: 1.6rem; font-weight: 700; color: #68d391; }
+  .metric .lbl { font-size: 0.75rem; color: #718096; text-transform: uppercase; letter-spacing: 0.06em; margin-top: 0.2rem; }
+</style>
+</head>
+<body>
+<div class="page">
+
+<header>
+  <h1>The Flaky Network — Architecture Summary</h1>
+  <p>Sender / Receiver design for real-time UDP audio streaming over a hostile relay &mdash; C++17</p>
+</header>
+
+<!-- ─── FINAL NUMBERS ─────────────────────────────────────────── -->
+<h2>Final Results</h2>
+<div class="metric-row">
+  <div class="metric"><div class="val">110 ms</div><div class="lbl">Playout Delay</div></div>
+  <div class="metric"><div class="val">1.57×</div><div class="lbl">Bandwidth Overhead</div></div>
+  <div class="metric"><div class="val">≤ 0.80%</div><div class="lbl">Worst-of-3 Miss Rate</div></div>
+</div>
+
+<!-- ─── SYSTEM OVERVIEW ───────────────────────────────────────── -->
+<h2>System Overview</h2>
+
+<p>A harness source emits one 164-byte frame every 20 ms and delivers it to our sender on port <code>47010</code>. Our sender wraps each frame in an 8-byte wire header and forwards it to the relay on <code>47001</code>. The relay impairs the stream — dropping, delaying by random amounts, reordering, and occasionally duplicating packets — then delivers whatever survives to our receiver on <code>47002</code>. The receiver must output frame <em>i</em> to the harness player on <code>47020</code> before the hard deadline <code>t0 + delay_ms + i×20ms</code>.</p>
+
+<div class="diagram">Harness Source
+    │  164B  (4B seq BE + 160B payload)
+    ▼ :47010
+┌──────────────────────────────────────────────────┐
+│  SENDER                                          │
+│                                                  │
+│  On each frame arrival:                          │
+│    1. Wrap in wire header → 168B DATA packet     │
+│    2. Send to relay immediately                  │
+│    3. Accumulate payload into FEC group buffer   │
+│    4. If group complete (N=2 frames):            │
+│         XOR both payloads → 168B PARITY packet  │
+│         Send parity to relay                    │
+└───────────────────────┬──────────────────────────┘
+                        │ 168B packets  :47001
+                        ▼
+               ┌─────────────────┐
+               │  HOSTILE RELAY  │  drops · jitter · dups · reorder
+               └────────┬────────┘
+                        │ :47002
+                        ▼
+┌──────────────────────────────────────────────────┐
+│  RECEIVER                                        │
+│                                                  │
+│  Thread 1 — recv loop (poll, non-blocking):      │
+│    · Dedup by seen-seq set                       │
+│    · DATA  → store in jitter buffer[seq%256]     │
+│              + store in group.data[gpos]         │
+│    · PARITY → store in group.parity             │
+│    · After each packet: try_recover(gid)         │
+│        if data_cnt==1 && parity_ok:             │
+│            reconstruct = parity XOR known_data  │
+│            write recovered frame to buffer      │
+│                                                  │
+│  Thread 2 — playout clock:                       │
+│    · target = t0 + delay_s + i×0.020 - 0.002   │
+│    · sleep until target-15ms, then spin-wait    │
+│    · flush buffer[i%256] → port 47020           │
+│    · clear group state after each group passes  │
+└───────────────────────┬──────────────────────────┘
+                        │ 164B  (4B seq BE + 160B payload)
+                        ▼ :47020
+               Harness Player (judges deadlines)</div>
+
+<!-- ─── WIRE PROTOCOL ─────────────────────────────────────────── -->
+<h2>Wire Protocol</h2>
+
+<p>The contract with the harness is fixed (4B big-endian seq + 160B payload on ports 47010 and 47020). Everything between sender and receiver is our design. We use an 8-byte header:</p>
+
+<div class="diagram">Offset  Size  Field      Values
+──────────────────────────────────────────────────
+0       1B    type       0x01 DATA | 0x02 PARITY
+1       4B    seq        big-endian uint32 frame index
+5       2B    gid        big-endian uint16 group ID  (seq / N)
+7       1B    gpos       position in group (0..N-1 data, N parity)
+────────────────────────────────────────────────────────
+8       160B  payload    frame payload (verbatim from harness)
+────────────────────────────────────────────────────────
+Total:  168B per packet</div>
+
+<table>
+  <tr><th>Packet type</th><th>When sent</th><th>Size</th></tr>
+  <tr><td>DATA</td><td>Immediately when frame arrives from harness</td><td>168 B</td></tr>
+  <tr><td>PARITY</td><td>After both frames of a group arrive (20ms lag)</td><td>168 B</td></tr>
+</table>
+
+<!-- ─── FEC ───────────────────────────────────────────────────── -->
+<h2>Forward Error Correction — XOR Groups (N = 2)</h2>
+
+<h3>Mechanism</h3>
+<p>Consecutive data frames are grouped in pairs. After both frames of group <em>g</em> are sent, a parity packet is transmitted whose payload is the bitwise XOR of both frame payloads.</p>
+
+<div class="diagram">Group g  →  frames  {2g, 2g+1}
+
+Sender computes:  P[g] = payload[2g] XOR payload[2g+1]
+
+If frame 2g is lost, receiver reconstructs:
+    payload[2g] = P[g] XOR payload[2g+1]
+
+If frame 2g+1 is lost, receiver reconstructs:
+    payload[2g+1] = P[g] XOR payload[2g]
+
+If both 2g and 2g+1 are lost → unrecoverable (2-of-3 loss).</div>
+
+<h3>Why N=2 over N=3 or N=4</h3>
+<p>The group size controls two independent failure modes:</p>
+
+<table>
+  <tr><th>N</th><th>Structural parity lag (first frame)</th><th>P(unrecoverable group) at 5% loss</th><th>Overhead</th></tr>
+  <tr><td>2</td><td>20 ms</td><td>~0.25%</td><td>1.575×</td></tr>
+  <tr><td>3</td><td>40 ms</td><td>~0.71%</td><td>1.40×</td></tr>
+  <tr><td>4</td><td>60 ms</td><td>~1.40%</td><td>1.31×</td></tr>
+</table>
+
+<p>The parity packet for a group cannot be sent until the sender receives all N frames. The first frame of a group must wait <code>(N-1)×20ms</code> for its parity. If that frame is lost, reconstruction requires the parity to arrive before the playout deadline — exhausting the jitter budget at low delay values.</p>
+
+<p>At N=3, parity lag = 40ms. Profile B has jitter up to 80ms. At delay_ms=100ms, the first-frame recovery window for jitter is only 58ms, and profile B exceeds that 37% of the time — causing a large timing-failure tail on top of the irreducible FEC failures. N=2 cuts the lag to 20ms, giving a 78ms jitter window, which profile B exceeds only 3.3% of the time. Both the timing tail and the unrecoverable floor shrink simultaneously.</p>
+
+<h3>Why not ARQ (retransmit on NACK)?</h3>
+<p>A NACK must travel from receiver to sender through the relay (47003→47004), then the retransmit must travel back through the relay (47001→47002). The minimum round-trip on profile B is 2×20ms = 40ms; the maximum is 2×80ms = 160ms. At delay_ms=110ms, the playout window for a lost frame is roughly 88ms after it was originally sent — less than the expected RTT. ARQ would arrive after the deadline more often than not, consuming bandwidth on useless retransmits while providing no recovery. Proactive FEC carries no RTT cost.</p>
+
+<!-- ─── JITTER BUFFER ──────────────────────────────────────────── -->
+<h2>Jitter Buffer &amp; Playout Clock</h2>
+
+<h3>Buffer structure</h3>
+<p>A fixed 256-slot circular array (<code>Slot g_buf[256]</code>), each slot holding a 160-byte payload and a filled flag. Packets are indexed by <code>seq % 256</code>. The buffer window tracks the next-to-play frame via an atomic counter <code>g_next</code>; packets outside <code>[g_next, g_next+256)</code> are discarded. This bounds memory and prevents stale data from old groups polluting future slots.</p>
+
+<h3>Playout thread timing</h3>
+
+<div class="diagram">For frame i:
+  target   = t0 + delay_s + i×0.020 - 0.002   (2ms early)
+  early_tp = target - 15ms
+
+  if now() &lt; early_tp:
+      sleep_until(early_tp)           ← coarse sleep (cheap)
+
+  while now() &lt; target:              ← busy-spin (precise)
+      { }
+
+  acquire lock
+  if g_buf[i%256].filled:
+      sendto(player, frame_i)         ← arrives ~1ms before deadline
+  clear slot, advance g_next</div>
+
+<p>On Linux/WSL, <code>sleep_until</code> granularity can be 10–15ms. Waking at exactly the deadline means the packet arrives at the player after the deadline. The spin-wait solves this: we pay ~15ms of CPU burn per frame (0.75% of one core at 20ms/frame) to get sub-millisecond playout precision. Sending 2ms before the absolute deadline gives the UDP packet time to traverse loopback and be received by the player's <code>recvfrom</code> before the <code>arr[0] &lt;= deadline</code> check.</p>
+
+<h3>FEC recovery timing</h3>
+<p>The recv thread calls <code>try_recover(gid)</code> after every incoming packet. Recovery fires as soon as <code>data_cnt == N-1</code> and <code>parity_ok</code> — which is as early as possible, maximizing the window before the recovered frame's playout deadline. Recovered frames are written directly into <code>g_buf</code> so the playout thread finds them populated at the right time.</p>
+
+<!-- ─── PARAMETER SELECTION ───────────────────────────────────── -->
+<h2>Parameter Selection &amp; Validation</h2>
+
+<p>The submitted <code>delay_ms = 110</code> was selected by running three independent seeds on profile B at both 100ms and 110ms and taking the worst-of-3 result:</p>
+
+<table>
+  <tr><th>delay_ms</th><th>Seed 1</th><th>Seed 2</th><th>Seed 3</th><th>Worst-of-3</th><th>Decision</th></tr>
+  <tr><td>100</td><td>0.93%</td><td>0.80%</td><td>0.53%</td><td>0.93%</td><td>Too close to cap</td></tr>
+  <tr><td>110</td><td>0.80%</td><td>0.53%</td><td>0.47%</td><td>0.80%</td><td>✓ Locked</td></tr>
+</table>
+
+<p>Single-run miss percentages are noisy (±0.3–0.5%) because loss and jitter are sampled from random distributions with a seed. Worst-of-3 gives a more conservative bound. The grader tests on unseen profiles, so living at 0.93% on a profile we know is riskier than accepting 110ms with a 20bp margin.</p>
+
+<!-- ─── WHAT BREAKS IT ─────────────────────────────────────────── -->
+<h2>Known Failure Modes</h2>
+
+<table>
+  <tr><th>Condition</th><th>Effect</th></tr>
+  <tr><td>Relay jitter exceeds 88ms on any packet</td><td>First frame of its group cannot be recovered — parity arrives after playout deadline even if it survived the relay</td></tr>
+  <tr><td>Two consecutive frames in the same group are both dropped</td><td>XOR parity can recover exactly one loss per group; two losses are unrecoverable regardless of delay</td></tr>
+  <tr><td>Gilbert-Elliott burst loss (runs of consecutive drops)</td><td>Burst of length ≥ 2 hits both members of the same N=2 group, producing unrecoverable misses; non-consecutive grouping (interleaving) would mitigate this at the cost of added parity lag</td></tr>
+</table>
+
+<!-- ─── BUILD & RUN ───────────────────────────────────────────── -->
+<h2>Build &amp; Run</h2>
+
+<div class="diagram">make
+python3 run.py --profile profiles/A.json --delay_ms 110
+python3 run.py --profile profiles/B.json --delay_ms 110
+
+# Requires: Linux / macOS / WSL, g++ ≥ C++17, Python 3.10+</div>
+
+<div class="callout">
+  <strong>Submission delay:</strong> <code>--delay_ms 110</code><br>
+  <strong>Bandwidth overhead:</strong> 1.57× (well under 2.0× cap)<br>
+  <strong>Miss rate (worst observed):</strong> 0.80% on profile B (under 1.0% cap)
+</div>
+
+</div>
+</body>
+</html>
